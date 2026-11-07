@@ -10,6 +10,7 @@ import { findStoredMatch } from './inventoryMatch';
 import { useFilamentLabels } from './useFilamentLabels';
 import { useFilamentPolicies } from '../../hooks/useFilamentPolicies';
 import { filamentAllowed, filamentName } from '../../utils/filamentScope';
+import { AS_SLICED_VALUE } from '../../hooks/useFilamentMapping';
 import type { FilamentReqsData } from './types';
 
 /** A slot's override. `tray_info_idx` is set only for an inventory pick whose
@@ -136,12 +137,28 @@ export function FilamentOverride({
   }, [inventoryFilaments]);
 
   const filaments = filamentReqs?.filaments;
-  const hasInventory = (inventoryFilaments?.length ?? 0) > 0;
-  if (!filaments || filaments.length === 0 || (availableFilaments.length === 0 && !hasInventory)) {
+  // #3460: an empty `availableFilaments` — and no inventory colours — no
+  // longer hides the panel. Its rows still carry the force-colour checkbox,
+  // which is the only way to ask for "as sliced" when no printer of the model
+  // has anything loaded right now — exactly the situation where the job
+  // should wait for the colours to be.
+  if (!filaments || filaments.length === 0) {
     return null;
   }
 
   const handleChange = (slotId: number, value: string, inventoryEntry?: InventoryFilament) => {
+    if (value === AS_SLICED_VALUE) {
+      // "As sliced" is the placeholder state itself: drop any override and arm
+      // the force toggle so dispatch waits for the sliced colour
+      // (#3460). The pick replaces an inventory auto-tick, so release it —
+      // a manual arm must survive a later reset.
+      const next = { ...overrides };
+      delete next[slotId];
+      onChange(next);
+      onForceColorMatchChange?.(slotId, true);
+      onAutoForceColorRelease?.(slotId);
+      return;
+    }
     if (value === '') {
       // Reset to original
       const next = { ...overrides };
@@ -339,9 +356,20 @@ export function FilamentOverride({
                       inventoryRows.find((f) => inventoryValue(f) === next),
                     )
                   }
-                  placeholder={`${t('printModal.originalFilament')}: ${resolvedName} (${colorLabel})`}
+                  // When force is armed and no override is set, this slot IS the
+                  // "as sliced" pick — say so instead of the generic original
+                  // label (#3460).
+                  placeholder={
+                    (forceColorMatch?.[req.slot_id] ?? false) && !isOverridden
+                      ? t('printModal.asSliced', { name: resolvedName, color: colorLabel })
+                      : `${t('printModal.originalFilament')}: ${resolvedName} (${colorLabel})`
+                  }
                   placeholderOption={{ rgba: req.color, hex: displayHex(req.color) }}
-                  disabled={compatible.length === 0 && !grouped}
+                  // The picker stays usable with nothing loaded anywhere on the
+                  // model and nothing in inventory: the "As sliced" row needs no
+                  // tray to be meaningful, and it is the point of the empty-AMS
+                  // case (#3460). Grouped inventory rows keep it alive too.
+                  disabled={compatible.length === 0 && !grouped && !onForceColorMatchChange}
                   ariaLabel={t('printModal.overrideForFilament', { name: resolvedName })}
                   exactMatchLabel={t('printModal.exactColorMatch')}
                   className={
@@ -350,6 +378,25 @@ export function FilamentOverride({
                       : 'border-bambu-gray/30 text-bambu-gray'
                   }
                   options={[
+                    // #3460: the sliced file's own colour, as an explicit pick.
+                    // Selecting it clears any override and arms "Force color
+                    // match", so dispatch waits until some printer of the model
+                    // actually holds the colour. Only offered when the caller
+                    // persists force flags — without one the pick could not say
+                    // what it means — and hidden once the slot already IS the
+                    // as-sliced pick (force armed, no override), where the
+                    // placeholder row reads the same and a second row would
+                    // look like a second choice.
+                    ...(onForceColorMatchChange
+                      && !((forceColorMatch?.[req.slot_id] ?? false) && !isOverridden)
+                      ? [{
+                          value: AS_SLICED_VALUE,
+                          label: t('printModal.asSliced', { name: resolvedName, color: colorLabel }),
+                          rgba: req.color,
+                          exactMatch: true,
+                        }]
+                      : []),
+
                     ...compatible.map((f, idx) => {
                       // Listed but not selectable: the group may not use it (#3522).
                       const blocked = !filamentAllowed(filamentPolicies, f.type, f.tray_info_idx);

@@ -14,6 +14,7 @@ import {
   buildFilamentComparison,
   buildLoadedFilaments,
   useFilamentMapping,
+  AS_SLICED_TRAY_ID,
 } from '../../hooks/useFilamentMapping';
 import { useMultiPrinterFilamentMapping, type PerPrinterConfig } from '../../hooks/useMultiPrinterFilamentMapping';
 import { useFilamentPolicies } from '../../hooks/useFilamentPolicies';
@@ -24,7 +25,7 @@ import { isGcodeCompatible, isPrinterCurrentlyDispatchable } from '../../utils/p
 import { getCurrencySymbol } from '../../utils/currency';
 import { getBedTypeInfo } from '../../utils/bedType';
 import { toDateTimeLocalValue, parseUTCDate } from '../../utils/date';
-import { isPlaceholderDate, effectivePreferLowest, filamentTypesCompatible } from '../../utils/amsHelpers';
+import { isPlaceholderDate, effectivePreferLowest, filamentTypesCompatible, normalizeColorForCompare } from '../../utils/amsHelpers';
 import { resolveSlicerAmsMapping } from './archiveAmsMapping';
 import { FilamentMapping } from './FilamentMapping';
 import { FilamentOverride, type FilamentOverrideEntry } from './FilamentOverride';
@@ -391,6 +392,33 @@ export function PrintModal({
     if (auto) autoForcedSlots.current.add(slotId);
     else autoForcedSlots.current.delete(slotId);
     setForceColorMatch((prev) => ({ ...prev, [slotId]: value }));
+    if (!value) {
+      // Unticking also removes an "As sliced" pick (#3460): the sentinel
+      // mapping's whole meaning was to wait for the sliced colour, and
+      // leaving it behind would keep the slot off every tray for no stated
+      // reason.
+      setManualMappings((prev) => {
+        if (prev[slotId] !== AS_SLICED_TRAY_ID) return prev;
+        const next = { ...prev };
+        delete next[slotId];
+        return next;
+      });
+      setManualMappingsByPlate((prev) => {
+        let changed = false;
+        const next: Record<number, Record<number, number>> = {};
+        for (const [plateId, mappings] of Object.entries(prev)) {
+          if (mappings[slotId] === AS_SLICED_TRAY_ID) {
+            const copy = { ...mappings };
+            delete copy[slotId];
+            next[Number(plateId)] = copy;
+            changed = true;
+          } else {
+            next[Number(plateId)] = mappings;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
   };
   // Reset / switch to a loaded row: untick again, unless the user touched the box since.
   const releaseAutoForceColor = (slotId: number) => {
@@ -710,6 +738,90 @@ export function PrintModal({
     [effectiveFilamentReqs, filamentOverrides],
   );
 
+  // Reopen display (#3460): a stored forced entry that restates the 3MF's own
+  // filament is the armed "As sliced" pick, not an override — hydrating it as
+  // one made the required side (and with it the queue row) read the override
+  // values as if the file had been sliced that way. Un-hydrate those so the
+  // requirement shows the 3MF's own values, and pin the sentinel so the
+  // mapping panel displays the armed pick. The sentinel is pinned once per
+  // slot per opened job: after that the slot is the user's, so clearing it
+  // back to auto-match (or a tray picked since) is never re-pinned by a later
+  // run. An unticked slot is left alone (the user withdrew the wait). Deliberate swaps — a stored
+  // forced entry that names a DIFFERENT filament — are untouched: they stay
+  // hydrated and displayed as the demand they became (#3133/#3445).
+  // The comparison runs against the RAW 3MF requirements
+  // (`effectiveFilamentReqs`), never `mappingFilamentReqs`: the latter folds
+  // the overrides back in, which would make the type/colour halves of
+  // `restatesSliced` pass for every stored slot and misread idx-less forced
+  // swaps as restatements.
+  // `unhydrated` remembers the slots whose override this took away, so the
+  // save path still treats them as the stored demand they were (#3711).
+  const asSlicedPinned = useRef<{ itemId: number | undefined; slots: Set<number>; unhydrated: Set<number> }>({
+    itemId: undefined,
+    slots: new Set(),
+    unhydrated: new Set(),
+  });
+  useEffect(() => {
+    if (mode !== 'edit-queue-item') return;
+    if (asSlicedPinned.current.itemId !== queueItem?.id) {
+      asSlicedPinned.current = { itemId: queueItem?.id, slots: new Set(), unhydrated: new Set() };
+    }
+    const pinned = asSlicedPinned.current.slots;
+    const stored = queueItem?.filament_overrides;
+    if (!stored?.length) return;
+    const reqs = effectiveFilamentReqs;
+    if (!reqs?.filaments?.length) return;
+    const reqBySlot = new Map(
+      reqs.filaments.map((r) => [
+        r.slot_id,
+        // The client's FilamentRequirementsResponse type omits tray_info_idx,
+        // but the payload carries it (the matcher relies on it) — read it
+        // loosely.
+        { type: r.type, color: r.color, tray_info_idx: (r as { tray_info_idx?: string }).tray_info_idx },
+      ]),
+    );
+    const nextOverrides = { ...filamentOverrides };
+    const nextMappings = { ...manualMappings };
+    let changed = false;
+    for (const o of stored) {
+      if (!o.force_color_match) continue;
+      // The live checkbox governs: an unticked slot had its wait withdrawn.
+      if (!forceColorMatch[o.slot_id]) continue;
+      const req = reqBySlot.get(o.slot_id);
+      if (!req) continue;
+      // "Restates the slice": same type and colour, and either the same
+      // preset or none recorded (older VP jobs armed the slot without one).
+      const restatesSliced =
+        (o.type || '').toUpperCase() === (req.type || '').toUpperCase()
+        && normalizeColorForCompare(o.color) === normalizeColorForCompare(req.color)
+        && (!o.tray_info_idx || o.tray_info_idx === (req.tray_info_idx ?? ''));
+      if (!restatesSliced) continue;
+      // Only a slot saved as sliced (no tray, -1) is shown as the pick. A job
+      // saved with a tray, or queued without a mapping (a virtual printer's),
+      // keeps its auto-matched tray, so saving it untouched does not turn
+      // that tray into -1. Model-mode jobs have no mapping to keep.
+      const storedTray = Array.isArray(queueItem?.ams_mapping) ? queueItem.ams_mapping[o.slot_id - 1] : undefined;
+      if (queueItem?.printer_id != null && storedTray !== -1) continue;
+      if (!pinned.has(o.slot_id)) {
+        pinned.add(o.slot_id);
+        if (manualMappings[o.slot_id] === undefined) {
+          nextMappings[o.slot_id] = AS_SLICED_TRAY_ID;
+          changed = true;
+        }
+      }
+      const cur = nextOverrides[o.slot_id];
+      if (cur && cur.type === o.type && cur.color === o.color) {
+        delete nextOverrides[o.slot_id];
+        asSlicedPinned.current.unhydrated.add(o.slot_id);
+        changed = true;
+      }
+    }
+    if (changed) {
+      setFilamentOverrides(nextOverrides);
+      setManualMappings(nextMappings);
+    }
+  }, [mode, queueItem, effectiveFilamentReqs, forceColorMatch, filamentOverrides, manualMappings]);
+
   // Fetch available filaments for model-based assignment (for filament override UI)
   // Preset id -> name, to store a colour name within its product line (SN-C9)
   const filamentNameByIdx = useFilamentNameByIdx();
@@ -922,6 +1034,7 @@ export function PrintModal({
   // Manual slot overrides are per plate: slot 3 of plate 1 and slot 3 of plate 2
   // are different prints and may want different trays.
   const [manualMappingsByPlate, setManualMappingsByPlate] = useState<Record<number, Record<number, number>>>({});
+
   // Rack position per filament group (#1784), and one set per plate for the
   // per-plate panels — each plate has its own groups.
   const [nozzleRackChoice, setNozzleRackChoice] = useState<Record<number, number>>(() => {
@@ -1610,7 +1723,9 @@ export function PrintModal({
         ? plateId != null ? manualMappingsByPlate[plateId] : undefined
         : sharedMappingPrinterId === null || sharedMappingPrinterId === printerId ? manualMappings : undefined;
       const tray = picks?.[slotId];
-      if (tray == null) return undefined;
+      // #3460: the "As sliced" sentinel is not a tray. The slot keeps the
+      // sliced colour it was built with; the force flag does the waiting.
+      if (tray == null || tray === AS_SLICED_TRAY_ID) return undefined;
       const keptForced =
         storedOverrideBySlot.get(slotId)?.force_color_match === true && openedWithTray(printerId, plateId, slotId) === tray;
       return keptForced ? undefined : tray;
@@ -1622,7 +1737,10 @@ export function PrintModal({
       const ticksShown = selectedPrinters.length === 1;
       const entries = overridesForPlate(plateId)
         ?.flatMap((o) => {
-          const changed = !!filamentOverrides[o.slot_id];
+          // A stored override the reopen display took away still counts:
+          // without it a forced job sent to several printers lost its
+          // per-printer picks (#3460, #3711).
+          const changed = !!filamentOverrides[o.slot_id] || asSlicedPinned.current.unhydrated.has(o.slot_id);
           if (!changed && !(o.force_color_match && ticksShown)) return [];
           const tray = o.force_color_match && printerId != null ? chosenTray(printerId, plateId, o.slot_id) : undefined;
           if (tray == null) return [o];
@@ -2364,7 +2482,11 @@ export function PrintModal({
   // Model mode has no printer and so no trays to map onto; what it offers instead
   // is the filament each slot must be printed in, which the scheduler matches
   // against whatever printer of the model it picks. Needs the model's loaded
-  // filaments to offer as alternatives.
+  // filaments to offer as alternatives — but the panel also carries the
+  // force-colour checkbox, which is meaningful with nothing loaded anywhere:
+  // "As sliced" (#3460) is how a job waits for the colours to arrive. So the
+  // gate is on having asked the model at all, not on its answer being
+  // non-empty.
   // Cross-model items have no targetModel by design — their candidates each
   // carry their own — so gate on having somewhere to source choices from.
   // Separate jobs send no overrides: the slots listed are the first file's.
@@ -2372,7 +2494,7 @@ export function PrintModal({
     assignmentMode === 'model'
     && !isSeparateJobs
     && (isCrossModel || !!targetModel)
-    && (((effectiveAvailableFilaments?.length ?? 0) > 0) || (inventoryEnabled && inventoryFilaments.length > 0));
+    && !!effectiveAvailableFilaments;
 
   // Only once the settings are known: before that the box would flash unchecked and enabled
   // (and show up for a Spoolman install). Not for a user who may not read the
