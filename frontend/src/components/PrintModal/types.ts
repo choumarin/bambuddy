@@ -323,6 +323,10 @@ export interface FilamentMappingProps {
    *  its forced colour for them (#3711): shown as picked, but not a pick
    *  made here, so they wait for the forced colour like an auto-filled slot. */
   keptForcedSlots?: number[];
+  /** Called when the user picks the "As sliced" row for a slot (#3460). Lets
+   *  the caller distinguish that pick from a plain force tick, which keeps
+   *  its pre-existing colour-only matching. */
+  onAsSlicedPick?: (slotId: number) => void;
   /** Names the plate this panel maps, when one panel is rendered per selected
    *  plate. Each plate prints its own subset of the file's slots and gets its
    *  own AMS mapping, so the panels have to be told apart. */

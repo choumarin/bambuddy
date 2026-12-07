@@ -72,6 +72,10 @@ interface FilamentOverrideProps {
   /** Undo an automatic tick (reset, or a switch to a loaded row), unless the
    *  user changed the box themselves since (#3590). */
   onAutoForceColorRelease?: (slotId: number) => void;
+  /** Called when the user picks the "As sliced" row for a slot (#3460). Lets
+   *  the caller distinguish that pick from a plain force tick, which keeps
+   *  its pre-existing colour-only matching. */
+  onAsSlicedPick?: (slotId: number) => void;
   /** Names the plate these requirements belong to, when one panel is rendered per
    *  selected plate. Each plate prints its own subset of the file's slots (#2552). */
   plateLabel?: string;
@@ -98,6 +102,7 @@ export function FilamentOverride({
   forceColorMatch,
   onForceColorMatchChange,
   onAutoForceColorRelease,
+  onAsSlicedPick,
   plateLabel,
   showHint = true,
 }: FilamentOverrideProps) {
@@ -149,13 +154,14 @@ export function FilamentOverride({
   const handleChange = (slotId: number, value: string, inventoryEntry?: InventoryFilament) => {
     if (value === AS_SLICED_VALUE) {
       // "As sliced" is the placeholder state itself: drop any override and arm
-      // the force toggle so dispatch waits for the sliced colour
+      // the force toggle so dispatch waits for the sliced colour + variant
       // (#3460). The pick replaces an inventory auto-tick, so release it —
       // a manual arm must survive a later reset.
       const next = { ...overrides };
       delete next[slotId];
       onChange(next);
       onForceColorMatchChange?.(slotId, true);
+      onAsSlicedPick?.(slotId);
       onAutoForceColorRelease?.(slotId);
       return;
     }

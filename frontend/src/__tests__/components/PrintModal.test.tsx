@@ -3848,6 +3848,14 @@ describe('PrintModal — force color match "as sliced" (#3460)', () => {
     await user.click(document.querySelector('button[type="submit"]') as HTMLElement);
   };
 
+  /** The model-mode override picker: a button[role=combobox], not a <select>. */
+  const overridePicker = async () => {
+    const pickers = await screen.findAllByRole('combobox');
+    const trigger = pickers.find((el) => el.tagName === 'BUTTON');
+    if (!trigger) throw new Error('override picker not rendered');
+    return trigger;
+  };
+
   const pickAsSliced = async (user: ReturnType<typeof userEvent.setup>, picker: HTMLElement) => {
     await user.click(picker);
     const listbox = await screen.findByRole('listbox');
@@ -3857,6 +3865,37 @@ describe('PrintModal — force color match "as sliced" (#3460)', () => {
     if (!asSliced) throw new Error('as-sliced option not offered');
     await user.click(asSliced);
   };
+
+  it('pins the sliced variant on an "As sliced" pick in model mode', async () => {
+    const user = userEvent.setup();
+    render(<PrintModal mode="create" archiveId={1} archiveName="Job" onClose={mockOnClose} />);
+
+    await user.click(await screen.findByRole('button', { name: /any model/i }));
+    const modelSelect = await waitFor(() => {
+      const select = screen
+        .getAllByRole('combobox')
+        .find((el) => (el as HTMLSelectElement).options[0]?.value === '' && (el as HTMLSelectElement).options[0]?.text === 'Select a model...');
+      if (!select) throw new Error('target model select not rendered');
+      return select as HTMLSelectElement;
+    });
+    await user.selectOptions(modelSelect, 'X1C');
+
+    await waitFor(() => expect(screen.getByText(/Filament Override/)).toBeInTheDocument());
+    await pickAsSliced(user, await overridePicker());
+    // The pick armed the force toggle — the whole meaning of the row.
+    expect(screen.getByRole('checkbox', { name: /force color match/i })).toBeChecked();
+
+    await submit(user);
+
+    await waitFor(() => expect(posted).toHaveLength(1));
+    expect(posted[0].target_model).toBe('X1C');
+    // The entry demands exactly what the slice asked for: the sliced colour
+    // AND the sliced variant (GFA00, Basic vs Matte vs Silk — #2650). The
+    // dispatcher holds the job until some printer of the model holds both.
+    expect(posted[0].filament_overrides).toEqual([
+      expect.objectContaining({ slot_id: 1, type: 'PLA', color: BROWN, tray_info_idx: 'GFA00', force_color_match: true }),
+    ]);
+  });
 
   it('maps an "As sliced" slot to no tray and waits for the sliced colour', async () => {
     const user = userEvent.setup();
@@ -3874,7 +3913,7 @@ describe('PrintModal — force color match "as sliced" (#3460)', () => {
     // carries the sliced colour, so dispatch holds until it is loaded.
     expect(patched[0].ams_mapping).toEqual([-1]);
     expect(patched[0].filament_overrides).toEqual([
-      expect.objectContaining({ slot_id: 1, type: 'PLA', color: BROWN, force_color_match: true }),
+      expect.objectContaining({ slot_id: 1, type: 'PLA', color: BROWN, tray_info_idx: 'GFA00', force_color_match: true }),
     ]);
   });
 
@@ -4107,6 +4146,52 @@ describe('PrintModal — force color match "as sliced" (#3460)', () => {
     ]);
   });
 
+  it('keeps a plain force tick colour-only, without the variant pin', async () => {
+    // Pre-#3460 behaviour, deliberately unchanged: ticking "Force color
+    // match" without the As-sliced pick demands type + colour only — no
+    // tray_info_idx in the saved override. The variant pin is exclusive to
+    // the As-sliced pick, so this PR never tightens the existing checkbox.
+    const user = userEvent.setup();
+    const item = createMockQueueItem({ printer_id: 1, target_model: null } as Partial<PrintQueueItem>);
+    render(<PrintModal mode="edit-queue-item" archiveId={1} archiveName="Job" queueItem={item} onClose={mockOnClose} />);
+
+    await user.click(await screen.findByText(/filament mapping/i));
+    await user.click(screen.getByRole('checkbox', { name: /force color match/i }));
+
+    await submit(user);
+
+    await waitFor(() => expect(patched).toHaveLength(1));
+    expect(patched[0].filament_overrides).toEqual([
+      { slot_id: 1, type: 'PLA', color: BROWN, color_name: expect.any(String), force_color_match: true },
+    ]);
+  });
+
+  it('saves a custom preset idx verbatim on an as-sliced pick', async () => {
+    // A third-party slice carries a P-code preset that no Bambu spool ever
+    // reports. The saved override keeps it verbatim — the dispatcher's
+    // blank-idx fallback then decides how strictly to wait — and the frontend
+    // must neither translate it to a GFA code nor drop it (#3460).
+    server.use(
+      http.get('/api/v1/archives/:id/filament-requirements', () =>
+        HttpResponse.json({
+          filaments: [{ slot_id: 1, type: 'PLA', color: BROWN, tray_info_idx: 'P4d64437', used_grams: 50 }],
+        }),
+      ),
+    );
+    const user = userEvent.setup();
+    const item = createMockQueueItem({ printer_id: 1, target_model: null } as Partial<PrintQueueItem>);
+    render(<PrintModal mode="edit-queue-item" archiveId={1} archiveName="Job" queueItem={item} onClose={mockOnClose} />);
+
+    await user.click(await screen.findByText(/filament mapping/i));
+    await pickAsSliced(user, await screen.findByRole('combobox', { name: /printer slot for/i }));
+
+    await submit(user);
+
+    await waitFor(() => expect(patched).toHaveLength(1));
+    expect(patched[0].filament_overrides).toEqual([
+      expect.objectContaining({ slot_id: 1, type: 'PLA', color: BROWN, tray_info_idx: 'P4d64437', force_color_match: true }),
+    ]);
+  });
 });
 
 describe('PrintModal — as-sliced on multi-plate files (#3460)', () => {
@@ -4223,10 +4308,10 @@ describe('PrintModal — as-sliced on multi-plate files (#3460)', () => {
     await waitFor(() => expect(queued).toHaveLength(2));
     const plate1 = queued.find((q) => q.plate_id === 1)!;
     const plate2 = queued.find((q) => q.plate_id === 2)!;
-    // Plate 1 waits as sliced: no tray, forced override (sliced colour).
+    // Plate 1 waits as sliced: no tray, forced override with the variant pin.
     expect(plate1.ams_mapping).toEqual([-1]);
     expect(plate1.filament_overrides).toEqual([
-      expect.objectContaining({ slot_id: 1, force_color_match: true }),
+      expect.objectContaining({ slot_id: 1, tray_info_idx: 'GFA00', force_color_match: true }),
     ]);
     // Plate 2 never picked anything: its slot auto-matches the red tray
     // (type-only, slot 2 indexed after slot 1) and carries nothing forced.

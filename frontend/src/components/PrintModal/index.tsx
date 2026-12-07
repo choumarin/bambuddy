@@ -397,6 +397,7 @@ export function PrintModal({
       // mapping's whole meaning was to wait for the sliced colour, and
       // leaving it behind would keep the slot off every tray for no stated
       // reason.
+      setAsSlicedPick((prev) => (prev[slotId] ? { ...prev, [slotId]: false } : prev));
       setManualMappings((prev) => {
         if (prev[slotId] !== AS_SLICED_TRAY_ID) return prev;
         const next = { ...prev };
@@ -1035,6 +1036,24 @@ export function PrintModal({
   // are different prints and may want different trays.
   const [manualMappingsByPlate, setManualMappingsByPlate] = useState<Record<number, Record<number, number>>>({});
 
+  // Per-slot "As sliced" picks (#3460): slots armed via the dropdown row
+  // rather than a plain force tick. Only these get the sliced variant pinned
+  // into the saved override (type + colour + tray_info_idx); a plain tick
+  // keeps its pre-existing colour-only matching, unchanged from before this
+  // feature. Cleared when force is unticked or a real tray pick replaces the
+  // pick. A model, plate or printer switch keeps it: the demand belongs to
+  // the slice, like the force flag itself.
+  const [asSlicedPick, setAsSlicedPick] = useState<Record<number, boolean>>({});
+
+  // The "As sliced" pick was made for this slot (#3460).
+  const handleAsSlicedPick = (slotId: number) =>
+    setAsSlicedPick((prev) => ({ ...prev, [slotId]: true }));
+
+  // A manual mapping update that replaces an "As sliced" pick with a real
+  // tray retires the pick — the tray is the slot's new alternative (#3445).
+  const retireAsSlicedPick = (slotId: number) =>
+    setAsSlicedPick((prev) => (prev[slotId] ? { ...prev, [slotId]: false } : prev));
+
   // Rack position per filament group (#1784), and one set per plate for the
   // per-plate panels — each plate has its own groups.
   const [nozzleRackChoice, setNozzleRackChoice] = useState<Record<number, number>>(() => {
@@ -1208,6 +1227,8 @@ export function PrintModal({
       // A tick the user set stays: slot ids are global to the file and the tick
       // does not depend on the model, so clearing it silently queued the job
       // without it (#3733). A tick an inventory pick set goes with that pick.
+      // An "As sliced" pick stays for the same reason (#3460): the demand is
+      // the slice's, which does not depend on the model either.
       const autoForced = autoForcedSlots.current;
       if (autoForced.size > 0) {
         setForceColorMatch((prev) => {
@@ -1655,7 +1676,25 @@ export function PrintModal({
             // An inventory pick is saved under the entry's own colour name, a stored
             // override under the one it came with; otherwise the hex is named (#3590).
             const colorName = userOverride?.colorName || getColorName(effectiveColor, productLineOf(preset, effectiveType, filamentNameByIdx));
-            entries.push({ slot_id: req.slot_id, type: effectiveType, color: effectiveColor, color_name: colorName, ...variant, force_color_match: isForceColor });
+            // The preset goes into the entry only when the slot was armed via
+            // the "As sliced" pick (#3460): that pick means the dispatcher
+            // waits for the sliced variant too (Basic vs Matte vs Silk,
+            // #2650) — the same pin the virtual printer's queue writes. A
+            // plain force tick keeps its pre-existing colour-only matching
+            // (no idx), and a swapped slot has no sliced variant to keep (an
+            // inventory pick carries its own, in `variant`); a blank one
+            // (third-party preset) stays blank so the backend's blank-idx
+            // fallback applies.
+            const pinnedIdx = variant.tray_info_idx
+              ?? (asSlicedPick[req.slot_id] && !userOverride ? req.tray_info_idx : undefined);
+            entries.push({
+              slot_id: req.slot_id,
+              type: effectiveType,
+              color: effectiveColor,
+              color_name: colorName,
+              ...(pinnedIdx ? { tray_info_idx: pinnedIdx } : {}),
+              force_color_match: isForceColor,
+            });
           }
         }
       } else {
@@ -2753,6 +2792,7 @@ export function PrintModal({
                 forceColorMatch={forceColorMatch}
                 onForceColorMatchChange={handleForceColorMatchChange}
                 onAutoForceColorRelease={releaseAutoForceColor}
+                onAsSlicedPick={handleAsSlicedPick}
               />
             )}
 
@@ -2787,6 +2827,7 @@ export function PrintModal({
                   forceColorMatch={forceColorMatch}
                   onForceColorMatchChange={handleForceColorMatchChange}
                   onAutoForceColorRelease={releaseAutoForceColor}
+                  onAsSlicedPick={handleAsSlicedPick}
                 />
               );
             })}
@@ -2894,6 +2935,13 @@ export function PrintModal({
                   // its tray IDs belong to that printer alone (#2799).
                   setSharedMappingPrinterId(effectivePrinterId!);
                   setManualMappings(next);
+                  // A real tray pick replaces an "As sliced" pick for that
+                  // slot (#3460): the tray is the new alternative.
+                  for (const [slotId, tray] of Object.entries(next)) {
+                    if (tray !== AS_SLICED_TRAY_ID && asSlicedPick[Number(slotId)]) {
+                      retireAsSlicedPick(Number(slotId));
+                    }
+                  }
                 }}
                 onEstimatedCostChange={setEstimatedCost}
                 budgetAvailable={billingEnabled ? selectedCostCenter?.budget_available ?? null : null}
@@ -2904,6 +2952,7 @@ export function PrintModal({
                 forceColorMatch={forceColorMatch}
                 onForceColorMatchChange={handleForceColorMatchChange}
                 keptForcedSlots={keptForcedSlots}
+                onAsSlicedPick={handleAsSlicedPick}
                 archiveAmsMapping={archiveSlicerAmsMapping}
                 nozzleRackChoice={nozzleRackChoice}
                 onNozzleRackChoiceChange={setNozzleRackChoice}
@@ -2924,9 +2973,16 @@ export function PrintModal({
                   filamentReqs={plateReqs}
                   blockedFilaments={blockedFilamentsByPlate.get(plateId) ?? []}
                   manualMappings={manualMappingsByPlate[plateId] ?? {}}
-                  onManualMappingChange={(mappings) =>
-                    setManualMappingsByPlate((prev) => ({ ...prev, [plateId]: mappings }))
-                  }
+                  onManualMappingChange={(mappings) => {
+                    setManualMappingsByPlate((prev) => ({ ...prev, [plateId]: mappings }));
+                    // A real tray pick replaces an "As sliced" pick for that
+                    // slot (#3460): the tray is the new alternative.
+                    for (const [slotId, tray] of Object.entries(mappings)) {
+                      if (tray !== AS_SLICED_TRAY_ID && asSlicedPick[Number(slotId)]) {
+                        retireAsSlicedPick(Number(slotId));
+                      }
+                    }
+                  }}
                   onEstimatedCostChange={(cost) =>
                     setEstimatedCostsByPlate((prev) => ({ ...prev, [plateId]: cost }))
                   }
@@ -2937,6 +2993,7 @@ export function PrintModal({
                   defaultCostPerKg={defaultCostPerKg}
                   forceColorMatch={forceColorMatch}
                   onForceColorMatchChange={handleForceColorMatchChange}
+                  onAsSlicedPick={handleAsSlicedPick}
                   archiveAmsMapping={archiveSlicerAmsMapping}
                   nozzleRackChoice={nozzleRackChoiceByPlate[plateId] ?? {}}
                   onNozzleRackChoiceChange={(choice) =>

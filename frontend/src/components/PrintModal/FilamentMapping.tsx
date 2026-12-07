@@ -34,6 +34,7 @@ export function FilamentMapping({
   defaultExpanded = false,
   forceColorMatch,
   onForceColorMatchChange,
+  onAsSlicedPick,
   keptForcedSlots,
   plateLabel,
   archiveAmsMapping,
@@ -334,6 +335,7 @@ export function FilamentMapping({
         // toggle — its whole meaning is "wait for the sliced colour".
         onManualMappingChange({ ...manualMappings, [slotId]: AS_SLICED_TRAY_ID });
         onForceColorMatchChange?.(slotId, true);
+        onAsSlicedPick?.(slotId);
       } else if (value === '') {
         // Clear manual override
         const next = { ...manualMappings };
